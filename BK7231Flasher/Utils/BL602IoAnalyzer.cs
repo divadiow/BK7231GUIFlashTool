@@ -67,6 +67,8 @@ namespace BK7231Flasher
             internal Proof Kind;
             internal string ClaimKey;
             internal int SupportSite = -1;
+            internal int[] PropertyOffsets = Array.Empty<int>();
+            internal bool ConflictingDeclaration;
             public string Source { get; set; }
             public string Evidence { get; set; }
             public bool IsGenericClue { get; set; }
@@ -131,6 +133,8 @@ namespace BK7231Flasher
             public int ApplicationScanEnd { get; set; }
             public int DecodedInstructionCount { get; set; }
 
+            internal readonly HashSet<int> MixedUsePins = new HashSet<int>();
+            internal bool ConditionalMeter;
             internal readonly HashSet<int> FactoryPins = new HashSet<int>();
             internal readonly Dictionary<string, int> MeterDefaults = new Dictionary<string, int>();
 
@@ -341,6 +345,7 @@ namespace BK7231Flasher
             public object Value;
             public string Kind;
             public byte[] Raw;
+            public int ValueOffset;
         }
 
         private sealed class DtbHeader
@@ -997,12 +1002,14 @@ namespace BK7231Flasher
                     byte[] raw = new byte[length];
                     if (length != 0)
                         Buffer.BlockCopy(blob, offset, raw, 0, length);
+                    int valueOffset = header.Base + offset;
                     offset = Align4(offset + length);
                     string propertyName = ReadCString(blob, stringsBase + nameOffset, out _);
                     string path = CurrentPath(stack);
                     if (!nodes.ContainsKey(path))
                         nodes[path] = new Dictionary<string, DtbProperty>(StringComparer.Ordinal);
                     nodes[path][propertyName] = DecodeProperty(raw);
+                    nodes[path][propertyName].ValueOffset = valueOffset;
                 }
                 else if (token == FdtNop)
                 {
@@ -1173,7 +1180,7 @@ namespace BK7231Flasher
             if (wifiPin.HasValue)
             {
                 AddFinding(result, wifiPin.Value, "Wi-Fi/status LED", Confidence.High,
-                    "DTB /config_gpio", "wifi_led_pin", false, Proof.Other, "wifi_led_pin");
+                    "DTB /config_gpio", "wifi_led_pin", false, Proof.Other, "wifi_led_pin", property: nodes["/config_gpio"]["wifi_led_pin"]);
             }
 
             HashSet<int> retainedChannels = new HashSet<int>();
@@ -1201,7 +1208,7 @@ namespace BK7231Flasher
                         Confidence.High,
                         "DTB /config_gpio/config_channel",
                         pair.Key + "; PCB population not proven by DTB",
-                        false, Proof.NamedOutput, pair.Key);
+                        false, Proof.NamedOutput, pair.Key, property: pair.Value);
                 }
             }
 
@@ -1231,7 +1238,7 @@ namespace BK7231Flasher
                         paired || keyIndex == 0 ? Confidence.High : Confidence.Medium,
                         "DTB /config_gpio/config_key",
                         pair.Key + (paired ? "; paired with output channel" : "; precise button/toggle role unresolved"),
-                        false, Proof.Other, pair.Key);
+                        false, Proof.Other, pair.Key, property: pair.Value);
                 }
             }
 
@@ -1260,7 +1267,7 @@ namespace BK7231Flasher
                                 Confidence.High,
                                 "DTB /config_gpio/config_lr_channel",
                                 onName,
-                                false, Proof.Other, onName);
+                                false, Proof.Other, onName, property: onProperty);
                     }
                     if (latchingProperties.TryGetValue(offName, out DtbProperty offProperty))
                     {
@@ -1271,7 +1278,7 @@ namespace BK7231Flasher
                                 Confidence.High,
                                 "DTB /config_gpio/config_lr_channel",
                                 offName,
-                                false, Proof.Other, offName);
+                                false, Proof.Other, offName, property: offProperty);
                     }
                 }
             }
@@ -1314,7 +1321,7 @@ namespace BK7231Flasher
                     Confidence.High,
                     path,
                     pair.Key,
-                    false, Proof.Other, pair.Key);
+                    false, Proof.Other, pair.Key, property: pair.Value);
             }
         }
 
@@ -1330,7 +1337,7 @@ namespace BK7231Flasher
         {
             int? pin = ScalarPin(PropertyValue(nodes, path, propertyName), unusedSentinel);
             if (pin.HasValue)
-                AddFinding(result, pin.Value, function, confidence, source, propertyName, false, kind, propertyName);
+                AddFinding(result, pin.Value, function, confidence, source, propertyName, false, kind, propertyName, property: nodes[path][propertyName]);
         }
 
         private static void ExtractLightingPinUseClues(
@@ -4423,6 +4430,7 @@ namespace BK7231Flasher
                         " sets UART1 to 4800 baud. Conditional firmware path only, not proof of the installed meter.";
                     if (SerialMeterProbe(p - 26))
                         result.Notes.Add("The UART timer checks 24-byte serial meter frames with an 8-bit checksum. TX/RX cannot be translated into CF, CF1 or SEL assignments.");
+                    result.ConditionalMeter = true;
                     Row(tx, "Meter UART1 TX (conditional)", why, Confidence.Medium, Proof.Conditional);
                     Row(rx, "Meter UART1 RX (conditional)", why, Confidence.Medium, Proof.Conditional);
                     result.Notes.Add("UART setup is conditional. It does not identify the installed metering IC or any BL0937 pulse inputs.");
@@ -4558,7 +4566,7 @@ namespace BK7231Flasher
             Confidence confidence,
             string source,
             string evidence,
-            bool generic, Proof kind = Proof.Other, string claimKey = null, int supportSite = -1)
+            bool generic, Proof kind = Proof.Other, string claimKey = null, int supportSite = -1, DtbProperty property = null)
         {
             if (pin < 0 || pin > 22)
             {
@@ -4574,6 +4582,7 @@ namespace BK7231Flasher
                 Kind = kind,
                 ClaimKey = claimKey,
                 SupportSite = supportSite,
+                PropertyOffsets = property == null ? Array.Empty<int>() : new[] { property.ValueOffset },
                 Source = source ?? string.Empty,
                 Evidence = evidence ?? string.Empty,
                 IsGenericClue = generic,
@@ -4613,6 +4622,7 @@ namespace BK7231Flasher
                     Kind = best.Kind,
                     ClaimKey = best.ClaimKey,
                     SupportSite = group.Max(f => f.SupportSite),
+                    PropertyOffsets = group.SelectMany(f => f.PropertyOffsets).Distinct().ToArray(),
                     Source = best.Source,
                     Evidence = combinedEvidence,
                     IsGenericClue = group.All(item => item.IsGenericClue),
@@ -4645,12 +4655,16 @@ namespace BK7231Flasher
                 bool competing = roles.Count > 1;
                 bool input = rows.Any(f => f.Kind == Proof.InputConfig);
                 if (competing || (input && (setup || table || rows.Any(f => f.Kind == Proof.NamedOutput))))
+                {
+                    result.MixedUsePins.Add(group.Key);
                     result.Notes.Add("GPIO" + group.Key + " has multiple roles or directions. Check for mode switching before use.");
+                }
 
                 foreach (Finding f in rows)
                 {
                     if (ambiguous.Contains(f) && f.BaseConfidence >= Confidence.Medium)
                     {
+                        f.ConflictingDeclaration = true;
                         SetConfidence(f, Confidence.Medium, "Different pins are declared for this role. Check which configuration is active.");
                         continue;
                     }
